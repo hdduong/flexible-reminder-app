@@ -32,6 +32,7 @@ import {
   getNotificationDiagnostics,
   getNotificationPermissionStatus,
   isNativeNotificationPlatform,
+  registerNotificationActionHandlers,
   requestNotificationPermission,
   rescheduleAllNotifications,
   sendTestNotification,
@@ -123,6 +124,9 @@ function App() {
   const showWebNotice = !isNativeNotificationPlatform() && !webNoticeDismissed;
 
   useEffect(() => {
+    // Registered before anything else so a cold start from a notification tap
+    // still delivers the retained tap event and stops the alarm burst.
+    registerNotificationActionHandlers();
     void bootstrap();
   }, []);
 
