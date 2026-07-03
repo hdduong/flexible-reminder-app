@@ -111,10 +111,7 @@ export async function removeStoredValue(key: string): Promise<void> {
 
   // Always clear the webview copies too — a leftover localStorage value would
   // be adopted back into Preferences by the next read.
-  if (hasLocalStorage()) {
-    globalThis.localStorage.removeItem(key);
-  }
-
+  removeFallbackValue(key);
   memoryStore.delete(key);
 }
 
@@ -198,6 +195,22 @@ async function adoptLegacyFallbackValue(
   }
 
   return legacyValue;
+}
+
+// Same best-effort contract as mirrorFallbackValue: clearing the webview copy
+// must never fail the caller once the native removal has run. If removeItem
+// throws, adoption reads (getItem) are almost certainly failing too, so the
+// lingering copy cannot resurrect the deleted value.
+function removeFallbackValue(key: string): void {
+  if (!hasLocalStorage()) {
+    return;
+  }
+
+  try {
+    globalThis.localStorage.removeItem(key);
+  } catch {
+    // Best-effort; native Preferences no longer holds the value.
+  }
 }
 
 // Keep the webview copy in sync with native Preferences: it is both the read

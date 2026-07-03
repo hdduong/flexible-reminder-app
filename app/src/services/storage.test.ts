@@ -146,6 +146,31 @@ describe("storage", () => {
     });
     expect(localStorage.getItem(STORAGE_KEYS.reminders)).toBeNull();
   });
+
+  it("still resolves removals when localStorage access throws", async () => {
+    vi.stubGlobal("localStorage", {
+      getItem: () => null,
+      setItem: () => undefined,
+      removeItem: () => {
+        throw new Error("storage access denied");
+      },
+    });
+    const preferences = {
+      get: vi.fn().mockResolvedValue({ value: null }),
+      remove: vi.fn().mockResolvedValue(undefined),
+      set: vi.fn(),
+    };
+
+    const { removeStoredValue, STORAGE_KEYS } =
+      await loadNativeStorage(preferences);
+
+    await expect(
+      removeStoredValue(STORAGE_KEYS.reminders),
+    ).resolves.toBeUndefined();
+    expect(preferences.remove).toHaveBeenCalledWith({
+      key: STORAGE_KEYS.reminders,
+    });
+  });
 });
 
 function createFakeLocalStorage(initial: Record<string, string> = {}) {
