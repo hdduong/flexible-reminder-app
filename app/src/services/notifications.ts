@@ -154,7 +154,7 @@ export function clearLastNativeNotificationError(): void {
 }
 
 function recordNativeNotificationError(label: string, error: unknown): void {
-  const detail = error instanceof Error ? error.message : String(error);
+  const detail = formatNativeError(error);
   lastNativeNotificationError = `${label}: ${detail}`;
   lastNotificationPluginError = lastNativeNotificationError;
 }
@@ -802,8 +802,9 @@ async function loadLocalNotificationsPlugin(): Promise<LocalNotificationsPlugin 
   notificationPluginMode = "direct-bridge";
 
   if (!isLocalNotificationsPluginAvailable()) {
-    lastNotificationPluginError =
-      "LocalNotifications is not reported by Capacitor.isPluginAvailable; trying the direct native bridge.";
+    console.warn(
+      "[notifications] LocalNotifications is not reported by Capacitor.isPluginAvailable; trying the direct native bridge.",
+    );
   }
 
   return createNativeBridgeLocalNotificationsPlugin(bridge);

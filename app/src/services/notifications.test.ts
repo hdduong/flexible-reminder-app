@@ -152,6 +152,27 @@ describe("notifications", () => {
     expect(isNativeNotificationPlatform()).toBe(false);
   });
 
+  it("uses the direct bridge without masking prior runtime errors when plugin registration is unavailable", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    try {
+      capacitorMocks.isPluginAvailable.mockReturnValue(false);
+
+      await expect(getNotificationDiagnostics()).resolves.toEqual(
+        expect.objectContaining({
+          available: true,
+          runtime: expect.objectContaining({
+            lastError: null,
+            pluginAvailable: false,
+            pluginMode: "direct-bridge",
+          }),
+        }),
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
   it("adds default sound to scheduled local notifications on iOS", async () => {
     const scheduledFor = new Date(Date.now() + 60_000);
 
@@ -281,7 +302,7 @@ describe("notifications", () => {
     expect(localNotificationMocks.schedule).not.toHaveBeenCalled();
   });
 
-  it("records the verbatim native failure for on-device display", async () => {
+  it("records formatted native failures for on-device display", async () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
 
@@ -292,7 +313,9 @@ describe("notifications", () => {
 
       await expect(sendTestNotification()).resolves.toBe("unavailable");
 
-      expect(getLastNativeNotificationError()).toBe("schedule: not implemented");
+      expect(getLastNativeNotificationError()).toBe(
+        "schedule: Error: not implemented",
+      );
 
       // Each attempt is scoped fresh: a later successful attempt must not keep
       // showing the stale failure detail.
