@@ -1130,9 +1130,11 @@ function formatNotificationRuntime(
     : "plugin not registered";
   const bridge = runtime.nativeBridgeAvailable ? "bridge ready" : "bridge missing";
   const mode =
-    runtime.pluginMode === "direct-bridge"
-      ? "direct bridge"
-      : runtime.pluginMode;
+    runtime.pluginMode === runtime.platform
+      ? null
+      : runtime.pluginMode === "direct-bridge"
+        ? "direct bridge"
+        : runtime.pluginMode;
 
   return [platform, plugin, bridge, mode, runtime.lastError]
     .filter(Boolean)

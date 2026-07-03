@@ -790,7 +790,7 @@ async function loadLocalNotificationsPlugin(): Promise<LocalNotificationsPlugin 
   if (typeof bridge.nativePromise !== "function") {
     notificationPluginMode = "unavailable";
     lastNotificationPluginError =
-      "Capacitor native bridge is missing; open the TestFlight app, not the web page.";
+      "Capacitor native bridge is missing; open the installed native app, not the web page.";
     return null;
   }
 
