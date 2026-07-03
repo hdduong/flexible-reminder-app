@@ -19,7 +19,7 @@ Flexible Reminder collects **nothing**. Specifically, the app does **not** colle
 - Device identifiers, advertising identifiers, or usage analytics
 - Crash reports or diagnostics sent to us by the app (if you opt in to Apple's "Share with App Developers" setting, Apple may share crash data with developers under Apple's own privacy policy and your iOS analytics settings)
 
-The app contains no analytics tools, no advertising, no tracking, and no third-party SDKs that collect data. There is no server for the app to talk to — it makes no network requests and works fully offline.
+The app contains no analytics tools, no advertising, no tracking, and no third-party SDKs that collect data. There is no server for the app to talk to — it never communicates with any external server, never transmits anything off your device, and works fully offline. (Internally the app loads its own bundled resources, such as its notification sound, from local app storage; nothing is fetched from the internet.)
 
 ## Where your data lives
 
@@ -35,15 +35,11 @@ If you enable the optional **Privacy Mode**, notifications hide your reminder te
 
 You can revoke notification permission at any time in iOS Settings. The app will still work, but you won't receive reminder alerts.
 
-## Data export
-
-You can export your reminder data from the app's Settings. Export is entirely user-initiated: the app creates a file on your device, and it stays wherever **you** choose to save or share it. We never receive a copy — there is nowhere for the app to send it.
-
 ## Data retention and deletion
 
 Your data stays on your device for as long as you keep it. You can delete individual reminders in the app at any time.
 
-**Deleting the app deletes all of its data.** Because your reminders live in the app's private storage, iOS removes everything when you uninstall the app. We hold no copy anywhere — which also means we cannot recover your data for you. (Copies may still exist in device backups you keep, such as iCloud or computer backups, or in files you exported yourself.)
+**Deleting the app deletes all of its data.** Because your reminders live in the app's private storage, iOS removes everything when you uninstall the app. We hold no copy anywhere — which also means we cannot recover your data for you. (Copies may still exist in device backups you keep, such as iCloud or computer backups.)
 
 ## Children's privacy
 
