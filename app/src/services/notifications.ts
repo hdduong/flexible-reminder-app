@@ -5,7 +5,6 @@ import type {
   NotificationPermissionStatus,
 } from "../types";
 import { Capacitor } from "@capacitor/core";
-import { LocalNotifications } from "@capacitor/local-notifications";
 import { getSettings, listRemindersFromStorage, updateSettings } from "./storage";
 import {
   addDays,
@@ -63,9 +62,41 @@ interface LocalNotificationsPlugin {
   areEnabled?: () => Promise<{ value: boolean }>;
 }
 
+export interface NotificationRuntimeDiagnostics {
+  platform: string;
+  nativePlatform: boolean;
+  pluginAvailable: boolean;
+  nativeBridgeAvailable: boolean;
+  pluginMode: "web" | "direct-bridge" | "unavailable";
+  lastError: string | null;
+}
+
+export interface NotificationDiagnostics {
+  available: boolean;
+  enabled: boolean | null;
+  pending: number;
+  delivered: number;
+  nextAt: string | null;
+  runtime: NotificationRuntimeDiagnostics;
+}
+
+interface CapacitorNativeBridge {
+  getPlatform?: () => string;
+  isNativePlatform?: () => boolean;
+  isPluginAvailable?: (name: string) => boolean;
+  nativePromise?: <T>(
+    pluginName: string,
+    methodName: string,
+    options?: unknown,
+  ) => Promise<T>;
+}
+
 let localNotificationsPromise: Promise<LocalNotificationsPlugin | null> | null =
   null;
 let actionTypesRegistered = false;
+let notificationPluginMode: NotificationRuntimeDiagnostics["pluginMode"] =
+  "unavailable";
+let lastNotificationPluginError: string | null = null;
 
 // Local notifications only exist inside the native Capacitor shell. When the
 // app is opened in Safari or as a Home Screen web app, getPlatform() is "web",
@@ -75,7 +106,26 @@ let actionTypesRegistered = false;
 // same predicate as loadLocalNotificationsPlugin, so the notice appears
 // exactly when the plugin is unreachable.
 export function isNativeNotificationPlatform(): boolean {
-  return Capacitor.getPlatform() !== "web";
+  const bridge = getCapacitorBridge();
+
+  if (typeof bridge.isNativePlatform === "function") {
+    return bridge.isNativePlatform();
+  }
+
+  return getCapacitorPlatform() !== "web";
+}
+
+export function getNotificationRuntimeDiagnostics(): NotificationRuntimeDiagnostics {
+  const bridge = getCapacitorBridge();
+
+  return {
+    platform: getCapacitorPlatform(),
+    nativePlatform: isNativeNotificationPlatform(),
+    pluginAvailable: isLocalNotificationsPluginAvailable(),
+    nativeBridgeAvailable: typeof bridge.nativePromise === "function",
+    pluginMode: notificationPluginMode,
+    lastError: lastNotificationPluginError,
+  };
 }
 
 // The exact reason the most recent native notification call failed, verbatim
@@ -95,11 +145,13 @@ export function getLastNativeNotificationError(): string | null {
 // constantly and would race the message composition in Settings.
 export function clearLastNativeNotificationError(): void {
   lastNativeNotificationError = null;
+  lastNotificationPluginError = null;
 }
 
 function recordNativeNotificationError(label: string, error: unknown): void {
   const detail = error instanceof Error ? error.message : String(error);
   lastNativeNotificationError = `${label}: ${detail}`;
+  lastNotificationPluginError = lastNativeNotificationError;
 }
 
 export async function requestNotificationPermission(): Promise<
@@ -138,7 +190,7 @@ export async function getNotificationPermissionStatus(): Promise<
   const plugin = await getLocalNotificationsPlugin();
 
   if (!plugin?.checkPermissions) {
-    return "denied";
+    return "unknown";
   }
 
   try {
@@ -152,17 +204,11 @@ export async function getNotificationPermissionStatus(): Promise<
   } catch (error) {
     recordNativeNotificationError("checkPermissions", error);
     resetLocalNotificationsPlugin();
-    return "denied";
+    return "unknown";
   }
 }
 
-export async function getNotificationDiagnostics(): Promise<{
-  available: boolean;
-  enabled: boolean | null;
-  pending: number;
-  delivered: number;
-  nextAt: string | null;
-}> {
+export async function getNotificationDiagnostics(): Promise<NotificationDiagnostics> {
   const plugin = await getLocalNotificationsPlugin();
 
   if (!plugin) {
@@ -172,6 +218,7 @@ export async function getNotificationDiagnostics(): Promise<{
       pending: 0,
       delivered: 0,
       nextAt: null,
+      runtime: getNotificationRuntimeDiagnostics(),
     };
   }
 
@@ -188,11 +235,12 @@ export async function getNotificationDiagnostics(): Promise<{
     .sort((left, right) => left - right);
 
   return {
-    available: true,
+    available: enabled !== null || pending !== null || delivered !== null,
     enabled,
     pending: appPending.length,
     delivered: appDelivered.length,
     nextAt: times.length > 0 ? new Date(times[0]).toISOString() : null,
+    runtime: getNotificationRuntimeDiagnostics(),
   };
 }
 
@@ -207,6 +255,10 @@ export async function sendTestNotification(): Promise<
   }
 
   const status = await getNotificationPermissionStatus();
+  if (status === "unknown") {
+    return "unavailable";
+  }
+
   if (status !== "granted") {
     return "denied";
   }
@@ -247,6 +299,10 @@ export async function sendTestNotification(): Promise<
       throw error;
     }
   });
+
+  if (scheduled) {
+    lastNotificationPluginError = null;
+  }
 
   return scheduled ? "scheduled" : "unavailable";
 }
@@ -574,7 +630,8 @@ async function ensureActionTypesRegistered(
       NOTIFICATION_NATIVE_CALL_TIMEOUT_MS,
     );
     actionTypesRegistered = true;
-  } catch {
+  } catch (error) {
+    recordNotificationPluginError("LocalNotifications.registerActionTypes", error);
     actionTypesRegistered = true;
   }
 }
@@ -611,9 +668,11 @@ async function getPendingNotifications(
       "LocalNotifications.getPending",
       NOTIFICATION_NATIVE_CALL_TIMEOUT_MS,
     );
-  } catch {
+  } catch (error) {
     if (options.resetOnFailure !== false) {
-      resetLocalNotificationsPlugin();
+      resetLocalNotificationsPlugin(error);
+    } else {
+      recordNotificationPluginError("LocalNotifications.getPending", error);
     }
     return null;
   }
@@ -632,7 +691,11 @@ async function getDeliveredNotifications(
       "LocalNotifications.getDeliveredNotifications",
       NOTIFICATION_NATIVE_CALL_TIMEOUT_MS,
     );
-  } catch {
+  } catch (error) {
+    recordNotificationPluginError(
+      "LocalNotifications.getDeliveredNotifications",
+      error,
+    );
     return null;
   }
 }
@@ -652,7 +715,8 @@ async function getNotificationsEnabled(
         NOTIFICATION_NATIVE_CALL_TIMEOUT_MS,
       )
     ).value;
-  } catch {
+  } catch (error) {
+    recordNotificationPluginError("LocalNotifications.areEnabled", error);
     return null;
   }
 }
@@ -671,8 +735,8 @@ async function cancelNotifications(
       "LocalNotifications.cancel",
       NOTIFICATION_NATIVE_CALL_TIMEOUT_MS,
     );
-  } catch {
-    resetLocalNotificationsPlugin();
+  } catch (error) {
+    resetLocalNotificationsPlugin(error);
   }
 }
 
@@ -696,27 +760,125 @@ function getNotificationScheduleTime(
   return Number.NaN;
 }
 
-function resetLocalNotificationsPlugin(): void {
+function resetLocalNotificationsPlugin(error?: unknown): void {
   // Surface the failure instead of swallowing it silently, then drop the cached
   // plugin handle and action-type registration so the next call re-resolves
   // them. A transient native failure/timeout must not disable notifications for
   // the rest of the session — the foreground reschedule and later actions can
   // retry once the bridge is responsive again.
-  console.warn(
-    "[notifications] native call failed or timed out; plugin reset for retry",
-  );
+  if (error) {
+    recordNotificationPluginError("native call failed or timed out", error);
+  } else {
+    console.warn(
+      "[notifications] native call failed or timed out; plugin reset for retry",
+    );
+  }
   localNotificationsPromise = null;
   actionTypesRegistered = false;
+  notificationPluginMode = "unavailable";
 }
 
 async function loadLocalNotificationsPlugin(): Promise<LocalNotificationsPlugin | null> {
-  if (Capacitor.getPlatform() === "web") {
+  if (!isNativeNotificationPlatform()) {
+    notificationPluginMode = "web";
+    lastNotificationPluginError = null;
     return null;
   }
 
-  // Statically imported (see storage.ts) to avoid a dynamic import() that can
-  // hang in the iOS WKWebView and freeze the app on first launch.
-  return LocalNotifications as unknown as LocalNotificationsPlugin;
+  const bridge = getCapacitorBridge();
+
+  if (typeof bridge.nativePromise !== "function") {
+    notificationPluginMode = "unavailable";
+    lastNotificationPluginError =
+      "Capacitor native bridge is missing; open the TestFlight app, not the web page.";
+    return null;
+  }
+
+  notificationPluginMode = "direct-bridge";
+
+  if (!isLocalNotificationsPluginAvailable()) {
+    lastNotificationPluginError =
+      "LocalNotifications is not reported by Capacitor.isPluginAvailable; trying the direct native bridge.";
+  }
+
+  return createNativeBridgeLocalNotificationsPlugin(bridge);
+}
+
+function createNativeBridgeLocalNotificationsPlugin(
+  bridge: CapacitorNativeBridge,
+): LocalNotificationsPlugin {
+  const call = <T>(methodName: string, options?: unknown) =>
+    bridge.nativePromise?.call(
+      bridge,
+      "LocalNotifications",
+      methodName,
+      options,
+    ) as Promise<T>;
+
+  return {
+    checkPermissions: () => call<PermissionResponse>("checkPermissions"),
+    requestPermissions: () => call<PermissionResponse>("requestPermissions"),
+    registerActionTypes: (options) => call<void>("registerActionTypes", options),
+    schedule: (options) => call<void>("schedule", options),
+    cancel: (options) => call<void>("cancel", options),
+    getPending: () =>
+      call<{ notifications: Array<LocalNotificationDescriptor> }>("getPending"),
+    getDeliveredNotifications: () =>
+      call<{ notifications: Array<LocalNotificationDescriptor> }>(
+        "getDeliveredNotifications",
+      ),
+    areEnabled: () => call<{ value: boolean }>("areEnabled"),
+  };
+}
+
+function getCapacitorBridge(): CapacitorNativeBridge {
+  return Capacitor as unknown as CapacitorNativeBridge;
+}
+
+function getCapacitorPlatform(): string {
+  try {
+    return getCapacitorBridge().getPlatform?.() ?? "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+function isLocalNotificationsPluginAvailable(): boolean {
+  try {
+    return (
+      getCapacitorBridge().isPluginAvailable?.("LocalNotifications") ?? false
+    );
+  } catch {
+    return false;
+  }
+}
+
+function recordNotificationPluginError(context: string, error: unknown): void {
+  lastNotificationPluginError = `${context}: ${formatNativeError(error)}`;
+  console.warn(`[notifications] ${lastNotificationPluginError}`, error);
+}
+
+function formatNativeError(error: unknown): string {
+  if (error instanceof Error) {
+    return `${error.name}: ${error.message}`;
+  }
+
+  if (typeof error === "object" && error !== null) {
+    const maybeError = error as { code?: unknown; message?: unknown };
+    const message =
+      typeof maybeError.message === "string" ? maybeError.message : null;
+    const code = typeof maybeError.code === "string" ? maybeError.code : null;
+
+    if (code && message) {
+      return `${code}: ${message}`;
+    }
+
+    if (message) {
+      return message;
+    }
+  }
+
+  return String(error);
 }
 
 function normalizePermissionStatus(

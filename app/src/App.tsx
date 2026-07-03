@@ -36,6 +36,7 @@ import {
   rescheduleAllNotifications,
   sendTestNotification,
 } from "./services/notifications";
+import type { NotificationDiagnostics } from "./services/notifications";
 
 type RepeatMode = "interval" | "exact_times";
 type Tab = "today" | "reminders" | "settings";
@@ -688,13 +689,8 @@ function SettingsScreen({
 }) {
   const [notificationStatus, setNotificationStatus] =
     useState<NotificationPermissionStatus>("unknown");
-  const [notificationDiagnostics, setNotificationDiagnostics] = useState<{
-    available: boolean;
-    enabled: boolean | null;
-    pending: number;
-    delivered: number;
-    nextAt: string | null;
-  } | null>(null);
+  const [notificationDiagnostics, setNotificationDiagnostics] =
+    useState<NotificationDiagnostics | null>(null);
   const [notificationMessage, setNotificationMessage] = useState<string | null>(
     null,
   );
@@ -805,6 +801,9 @@ function SettingsScreen({
     : "Checking scheduled notifications...";
   const isEnabledLabel =
     notificationDiagnostics?.enabled === false ? " · disabled" : "";
+  const runtimeLabel = notificationDiagnostics
+    ? formatNotificationRuntime(notificationDiagnostics.runtime)
+    : null;
   const canRequestNotifications =
     notificationDiagnostics !== null &&
     notificationStatus !== "granted" &&
@@ -827,6 +826,9 @@ function SettingsScreen({
             {isEnabledLabel}
           </strong>
           <span>{pendingLabel}</span>
+          {runtimeLabel && (
+            <small className="notification-runtime">{runtimeLabel}</small>
+          )}
         </div>
       </section>
 
@@ -1112,6 +1114,29 @@ function delayForNativeNotificationCommit(): Promise<void> {
   return new Promise((resolve) => {
     window.setTimeout(resolve, 350);
   });
+}
+
+function formatNotificationRuntime(
+  runtime: NotificationDiagnostics["runtime"],
+): string {
+  const platform =
+    runtime.platform === "ios"
+      ? "iOS"
+      : runtime.platform === "web"
+        ? "web"
+        : runtime.platform;
+  const plugin = runtime.pluginAvailable
+    ? "plugin registered"
+    : "plugin not registered";
+  const bridge = runtime.nativeBridgeAvailable ? "bridge ready" : "bridge missing";
+  const mode =
+    runtime.pluginMode === "direct-bridge"
+      ? "direct bridge"
+      : runtime.pluginMode;
+
+  return [platform, plugin, bridge, mode, runtime.lastError]
+    .filter(Boolean)
+    .join(" · ");
 }
 
 function TabBar({ active, onChange, onAdd }: { active: Tab; onChange: (tab: Tab) => void; onAdd: () => void }) {

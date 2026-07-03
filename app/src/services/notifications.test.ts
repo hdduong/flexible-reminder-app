@@ -14,6 +14,9 @@ import {
 
 const capacitorMocks = vi.hoisted(() => ({
   getPlatform: vi.fn(() => "ios"),
+  isNativePlatform: vi.fn(() => true),
+  isPluginAvailable: vi.fn(() => true),
+  nativePromise: vi.fn(),
 }));
 
 const localNotificationMocks = vi.hoisted(() => ({
@@ -36,10 +39,6 @@ const storageMocks = vi.hoisted(() => ({
 
 vi.mock("@capacitor/core", () => ({
   Capacitor: capacitorMocks,
-}));
-
-vi.mock("@capacitor/local-notifications", () => ({
-  LocalNotifications: localNotificationMocks,
 }));
 
 vi.mock("./storage", () => ({
@@ -86,6 +85,40 @@ describe("notifications", () => {
       ...input,
     }));
     capacitorMocks.getPlatform.mockReturnValue("ios");
+    capacitorMocks.isNativePlatform.mockReturnValue(true);
+    capacitorMocks.isPluginAvailable.mockReturnValue(true);
+    capacitorMocks.nativePromise.mockImplementation(
+      async (
+        pluginName: string,
+        methodName: string,
+        options?: unknown,
+      ) => {
+        if (pluginName !== "LocalNotifications") {
+          throw new Error(`Unexpected plugin ${pluginName}`);
+        }
+
+        switch (methodName) {
+          case "checkPermissions":
+            return localNotificationMocks.checkPermissions();
+          case "requestPermissions":
+            return localNotificationMocks.requestPermissions();
+          case "registerActionTypes":
+            return localNotificationMocks.registerActionTypes(options);
+          case "schedule":
+            return localNotificationMocks.schedule(options);
+          case "cancel":
+            return localNotificationMocks.cancel(options);
+          case "getPending":
+            return localNotificationMocks.getPending();
+          case "getDeliveredNotifications":
+            return localNotificationMocks.getDeliveredNotifications();
+          case "areEnabled":
+            return localNotificationMocks.areEnabled();
+          default:
+            throw new Error(`Unexpected native method ${methodName}`);
+        }
+      },
+    );
     localNotificationMocks.checkPermissions.mockResolvedValue({
       display: "granted",
     });
@@ -110,6 +143,7 @@ describe("notifications", () => {
     expect(isNativeNotificationPlatform()).toBe(true);
 
     capacitorMocks.getPlatform.mockReturnValue("web");
+    capacitorMocks.isNativePlatform.mockReturnValue(false);
     expect(isNativeNotificationPlatform()).toBe(false);
   });
 
@@ -132,6 +166,11 @@ describe("notifications", () => {
         }),
       ],
     });
+    expect(capacitorMocks.nativePromise).toHaveBeenCalledWith(
+      "LocalNotifications",
+      "schedule",
+      expect.any(Object),
+    );
   });
 
   it("waits for the iOS permission prompt without a native timeout", async () => {
@@ -190,6 +229,13 @@ describe("notifications", () => {
       enabled: true,
       nextAt,
       pending: 1,
+      runtime: expect.objectContaining({
+        nativeBridgeAvailable: true,
+        nativePlatform: true,
+        platform: "ios",
+        pluginAvailable: true,
+        pluginMode: "direct-bridge",
+      }),
     });
   });
 
@@ -243,6 +289,41 @@ describe("notifications", () => {
     // showing the stale failure detail.
     await expect(sendTestNotification()).resolves.toBe("scheduled");
     expect(getLastNativeNotificationError()).toBeNull();
+  });
+
+  it("reports native notification runtime failures", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    try {
+      capacitorMocks.nativePromise.mockRejectedValueOnce(
+        new Error("LocalNotifications missing"),
+      );
+      capacitorMocks.nativePromise.mockRejectedValueOnce(
+        new Error("LocalNotifications missing"),
+      );
+      capacitorMocks.nativePromise.mockRejectedValueOnce(
+        new Error("LocalNotifications missing"),
+      );
+
+      const diagnostics = await getNotificationDiagnostics();
+
+      expect(diagnostics).toEqual(
+        expect.objectContaining({
+          available: false,
+          delivered: 0,
+          enabled: null,
+          pending: 0,
+          runtime: expect.objectContaining({
+            lastError: expect.stringContaining("LocalNotifications missing"),
+            nativeBridgeAvailable: true,
+            nativePlatform: true,
+            pluginMode: "direct-bridge",
+          }),
+        }),
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 
   it("skips past and too-close occurrences before calling native scheduling", async () => {
