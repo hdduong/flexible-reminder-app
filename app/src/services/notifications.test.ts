@@ -6,6 +6,7 @@ import {
   getLastNativeNotificationError,
   getNotificationDiagnostics,
   isNativeNotificationPlatform,
+  registerNotificationActionHandlers,
   requestNotificationPermission,
   rescheduleAllNotifications,
   scheduleOccurrenceNotifications,
@@ -27,7 +28,25 @@ const localNotificationMocks = vi.hoisted(() => ({
   cancel: vi.fn(),
   getPending: vi.fn(),
   getDeliveredNotifications: vi.fn(),
+  removeDeliveredNotifications: vi.fn(),
   areEnabled: vi.fn(),
+}));
+
+type NotificationListener = (event: {
+  actionId?: string;
+  notification?: { extra?: Record<string, unknown> };
+  extra?: Record<string, unknown>;
+}) => void;
+
+const listenerMocks = vi.hoisted(() => ({
+  addListener: vi.fn(
+    (_eventName: string, _listener: NotificationListener) =>
+      Promise.resolve({ remove: vi.fn() }),
+  ),
+}));
+
+const alarmSoundMocks = vi.hoisted(() => ({
+  getAlarmSoundInstallation: vi.fn(async () => "alarm-v1.wav" as string | null),
 }));
 
 const storageMocks = vi.hoisted(() => ({
@@ -39,6 +58,14 @@ const storageMocks = vi.hoisted(() => ({
 
 vi.mock("@capacitor/core", () => ({
   Capacitor: capacitorMocks,
+}));
+
+vi.mock("@capacitor/local-notifications", () => ({
+  LocalNotifications: listenerMocks,
+}));
+
+vi.mock("./alarmSound", () => ({
+  getAlarmSoundInstallation: alarmSoundMocks.getAlarmSoundInstallation,
 }));
 
 vi.mock("./storage", () => ({
@@ -112,6 +139,8 @@ describe("notifications", () => {
             return localNotificationMocks.getPending();
           case "getDeliveredNotifications":
             return localNotificationMocks.getDeliveredNotifications();
+          case "removeDeliveredNotifications":
+            return localNotificationMocks.removeDeliveredNotifications(options);
           case "areEnabled":
             return localNotificationMocks.areEnabled();
           default:
@@ -132,6 +161,9 @@ describe("notifications", () => {
     localNotificationMocks.getDeliveredNotifications.mockResolvedValue({
       notifications: [],
     });
+    localNotificationMocks.removeDeliveredNotifications.mockResolvedValue(
+      undefined,
+    );
     localNotificationMocks.areEnabled.mockResolvedValue({ value: true });
   });
 
@@ -173,30 +205,61 @@ describe("notifications", () => {
     }
   });
 
-  it("adds default sound to scheduled local notifications on iOS", async () => {
+  it("schedules an alarm burst with the long alarm sound for each occurrence", async () => {
     const scheduledFor = new Date(Date.now() + 60_000);
+    const occurrence = createOccurrence(scheduledFor);
+
+    await scheduleOccurrenceNotifications(reminder, [occurrence], settings);
+
+    const [{ notifications }] = localNotificationMocks.schedule.mock.calls[0];
+    expect(notifications).toHaveLength(4);
+    notifications.forEach(
+      (
+        notification: {
+          id: number;
+          sound: string;
+          silent: boolean;
+          schedule: { at: Date };
+          extra: { occurrenceId: string; ring: number };
+        },
+        ring: number,
+      ) => {
+        expect(notification).toEqual(
+          expect.objectContaining({
+            body: "Drink water",
+            silent: false,
+            sound: "alarm-v1.wav",
+            title: "Reminder",
+            extra: expect.objectContaining({
+              occurrenceId: occurrence.id,
+              ring,
+            }),
+          }),
+        );
+        expect(notification.schedule.at).toEqual(
+          new Date(scheduledFor.getTime() + ring * 30_000),
+        );
+      },
+    );
+    expect(new Set(notifications.map((n: { id: number }) => n.id)).size).toBe(
+      4,
+    );
+  });
+
+  it("falls back to the default chime when the alarm sound is unavailable", async () => {
+    alarmSoundMocks.getAlarmSoundInstallation.mockResolvedValueOnce(null);
 
     await scheduleOccurrenceNotifications(
       reminder,
-      [createOccurrence(scheduledFor)],
+      [createOccurrence(new Date(Date.now() + 60_000))],
       settings,
     );
 
-    expect(localNotificationMocks.schedule).toHaveBeenCalledWith({
-      notifications: [
-        expect.objectContaining({
-          body: "Drink water",
-          silent: false,
-          sound: "default",
-          title: "Reminder",
-        }),
-      ],
-    });
-    expect(capacitorMocks.nativePromise).toHaveBeenCalledWith(
-      "LocalNotifications",
-      "schedule",
-      expect.any(Object),
-    );
+    const [{ notifications }] = localNotificationMocks.schedule.mock.calls[0];
+    expect(notifications).toHaveLength(4);
+    for (const notification of notifications) {
+      expect(notification.sound).toBe("default");
+    }
   });
 
   it("waits for the iOS permission prompt without a native timeout", async () => {
@@ -265,30 +328,34 @@ describe("notifications", () => {
     });
   });
 
-  it("schedules a visible test notification for on-device verification", async () => {
+  it("schedules a visible test notification burst for on-device verification", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-06-29T12:00:00.000Z"));
 
     await expect(sendTestNotification()).resolves.toBe("scheduled");
 
-    expect(localNotificationMocks.schedule).toHaveBeenCalledWith({
-      notifications: [
-        expect.objectContaining({
-          body: "If you can see this, notifications are working.",
-          silent: false,
-          sound: "default",
-          title: "Test reminder",
-          extra: expect.objectContaining({
-            app: "flexible-reminder",
-            test: true,
-          }),
-          schedule: expect.objectContaining({
-            at: new Date("2026-06-29T12:00:10.000Z"),
-            allowWhileIdle: true,
-          }),
+    const [{ notifications }] = localNotificationMocks.schedule.mock.calls[0];
+    expect(notifications).toHaveLength(4);
+    expect(notifications[0]).toEqual(
+      expect.objectContaining({
+        body: "If you can see this, notifications are working.",
+        silent: false,
+        sound: "alarm-v1.wav",
+        title: "Test reminder",
+        extra: expect.objectContaining({
+          app: "flexible-reminder",
+          test: true,
+          occurrenceId: expect.stringMatching(/^test:/),
         }),
-      ],
-    });
+        schedule: expect.objectContaining({
+          at: new Date("2026-06-29T12:00:10.000Z"),
+          allowWhileIdle: true,
+        }),
+      }),
+    );
+    expect(notifications[3].schedule.at).toEqual(
+      new Date("2026-06-29T12:01:40.000Z"),
+    );
   });
 
   it("does not request permission from the test notification action", async () => {
@@ -375,15 +442,17 @@ describe("notifications", () => {
     );
 
     const [{ notifications }] = localNotificationMocks.schedule.mock.calls[0];
-    expect(notifications).toHaveLength(1);
-    expect(notifications[0]).toEqual(
-      expect.objectContaining({
-        extra: expect.objectContaining({
-          occurrenceId: future.id,
-          scheduledFor: future.scheduledFor,
+    expect(notifications).toHaveLength(4);
+    for (const notification of notifications) {
+      expect(notification).toEqual(
+        expect.objectContaining({
+          extra: expect.objectContaining({
+            occurrenceId: future.id,
+            scheduledFor: future.scheduledFor,
+          }),
         }),
-      }),
-    );
+      );
+    }
   });
 
   it("coalesces overlapping full notification rebuilds", async () => {
@@ -427,6 +496,102 @@ describe("notifications", () => {
     await first;
 
     expect(localNotificationMocks.schedule).toHaveBeenCalledTimes(1);
+  });
+
+  it("caps each reminder at 32 pending notification slots", async () => {
+    storageMocks.reminders = [
+      {
+        ...reminder,
+        schedule: {
+          ...reminder.schedule,
+          daysOfWeek: [0, 1, 2, 3, 4, 5, 6],
+          startTime: "00:00",
+          endTime: "23:59",
+          intervalMinutes: 60,
+        },
+      },
+    ];
+
+    await rescheduleAllNotifications();
+
+    const [{ notifications }] = localNotificationMocks.schedule.mock.calls[0];
+    // 8 occurrences × (1 first ring + 3 re-alerts) — within iOS's 64-pending
+    // budget even with a second reminder scheduled alongside.
+    expect(notifications.length).toBeLessThanOrEqual(32);
+    const occurrenceIds = new Set(
+      notifications.map(
+        (n: { extra: { occurrenceId: string } }) => n.extra.occurrenceId,
+      ),
+    );
+    expect(occurrenceIds.size).toBeLessThanOrEqual(8);
+  });
+
+  it("stops the remaining rings when any ring is tapped or dismissed", async () => {
+    registerNotificationActionHandlers();
+
+    const actionCall = listenerMocks.addListener.mock.calls.find(
+      ([eventName]) => eventName === "localNotificationActionPerformed",
+    );
+    const receivedCall = listenerMocks.addListener.mock.calls.find(
+      ([eventName]) => eventName === "localNotificationReceived",
+    );
+    expect(actionCall).toBeDefined();
+    expect(receivedCall).toBeDefined();
+
+    localNotificationMocks.getPending.mockResolvedValueOnce({
+      notifications: [
+        {
+          id: 11,
+          title: "Reminder",
+          body: "Drink water",
+          extra: {
+            app: "flexible-reminder",
+            occurrenceId: "occ-1",
+            ring: 2,
+          },
+        },
+        {
+          id: 21,
+          title: "Reminder",
+          body: "Other occurrence",
+          extra: {
+            app: "flexible-reminder",
+            occurrenceId: "occ-2",
+            ring: 0,
+          },
+        },
+      ],
+    });
+    localNotificationMocks.getDeliveredNotifications.mockResolvedValueOnce({
+      notifications: [
+        {
+          id: 10,
+          title: "Reminder",
+          body: "Drink water",
+          extra: {
+            app: "flexible-reminder",
+            occurrenceId: "occ-1",
+            ring: 1,
+          },
+        },
+      ],
+    });
+
+    const actionHandler = actionCall?.[1];
+    actionHandler?.({
+      actionId: "dismiss",
+      notification: { extra: { occurrenceId: "occ-1" } },
+    });
+
+    // Only occ-1's rings are swept; the unrelated occurrence keeps ringing.
+    await vi.waitFor(() => {
+      expect(localNotificationMocks.cancel).toHaveBeenCalledWith({
+        notifications: [{ id: 11 }],
+      });
+      expect(
+        localNotificationMocks.removeDeliveredNotifications,
+      ).toHaveBeenCalledWith({ notifications: [{ id: 10 }] });
+    });
   });
 });
 

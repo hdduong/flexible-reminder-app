@@ -5,6 +5,8 @@ import type {
   NotificationPermissionStatus,
 } from "../types";
 import { Capacitor } from "@capacitor/core";
+import { LocalNotifications } from "@capacitor/local-notifications";
+import { getAlarmSoundInstallation } from "./alarmSound";
 import { getSettings, listRemindersFromStorage, updateSettings } from "./storage";
 import {
   addDays,
@@ -15,7 +17,21 @@ import { withNativeTimeout } from "./nativeTimeout";
 const APP_NOTIFICATION_MARKER = "flexible-reminder";
 const REMINDER_ACTION_TYPE_ID = "reminder-actions";
 const NOTIFICATION_LOOKAHEAD_DAYS = 14;
-const MAX_NOTIFICATIONS_PER_REMINDER = 32;
+// A single iOS notification cannot ring longer than its sound file, and iOS
+// caps notification sounds at 30 seconds. To keep ringing until the user
+// reacts, every occurrence schedules a burst: the first ring plus
+// ALARM_REPEAT_COUNT re-alerts spaced ALARM_REPEAT_INTERVAL_MS apart (just
+// past the ~28s alarm sound, so the ringing is near-continuous). Tapping or
+// dismissing any ring — or opening the app — cancels the rest of the burst.
+const ALARM_REPEAT_COUNT = 3;
+const ALARM_REPEAT_INTERVAL_MS = 30_000;
+// iOS keeps only the 64 soonest pending notifications per app, and each
+// occurrence now consumes (1 + ALARM_REPEAT_COUNT) of those slots.
+const MAX_NOTIFICATION_SLOTS_PER_REMINDER = 32;
+const MAX_OCCURRENCES_PER_REMINDER = Math.max(
+  1,
+  Math.floor(MAX_NOTIFICATION_SLOTS_PER_REMINDER / (1 + ALARM_REPEAT_COUNT)),
+);
 // iOS rejects a whole schedule batch if any trigger date reaches native code
 // at or before "now"; a small lead avoids bridge-delay failures.
 const MIN_NOTIFICATION_LEAD_MS = 5_000;
@@ -46,6 +62,7 @@ interface LocalNotificationsPlugin {
   registerActionTypes?: (options: {
     types: Array<{
       id: string;
+      iosCustomDismissAction?: boolean;
       actions: Array<{ id: string; title: string; foreground?: boolean }>;
     }>;
   }) => Promise<void>;
@@ -59,6 +76,9 @@ interface LocalNotificationsPlugin {
   getDeliveredNotifications?: () => Promise<{
     notifications: Array<LocalNotificationDescriptor>;
   }>;
+  removeDeliveredNotifications?: (options: {
+    notifications: Array<{ id: number }>;
+  }) => Promise<void>;
   areEnabled?: () => Promise<{ value: boolean }>;
 }
 
@@ -271,29 +291,26 @@ export async function sendTestNotification(): Promise<
   await ensureActionTypesRegistered(plugin);
 
   const at = new Date(Date.now() + TEST_NOTIFICATION_LEAD_MS);
-  const notification: LocalNotificationDescriptor = {
-    id: notificationIdForOccurrence(`test:${at.getTime()}`),
+  const occurrenceKey = `test:${at.getTime()}`;
+  const notifications = buildAlarmBurst({
+    occurrenceKey,
     title: "Test reminder",
     body: "If you can see this, notifications are working.",
-    sound: DEFAULT_NOTIFICATION_SOUND,
-    silent: false,
-    schedule: {
-      at,
-      allowWhileIdle: true,
-    },
+    firstAt: at.getTime(),
+    sound: await resolveNotificationSound(),
     extra: {
       app: APP_NOTIFICATION_MARKER,
       test: true,
+      occurrenceId: occurrenceKey,
       scheduledFor: at.toISOString(),
     },
-    actionTypeId: REMINDER_ACTION_TYPE_ID,
-  };
+  });
   let scheduled = false;
 
   await enqueueReconcile("schedule test notification", async () => {
     try {
       await withNativeTimeout(
-        plugin.schedule({ notifications: [notification] }),
+        plugin.schedule({ notifications }),
         "LocalNotifications.schedule (test)",
         NOTIFICATION_NATIVE_CALL_TIMEOUT_MS,
       );
@@ -426,7 +443,7 @@ export async function scheduleReminderNotifications(
   const occurrences = generateOccurrencesForReminder(reminder, {
     from: now,
     through: addDays(now, NOTIFICATION_LOOKAHEAD_DAYS),
-    limit: MAX_NOTIFICATIONS_PER_REMINDER,
+    limit: MAX_OCCURRENCES_PER_REMINDER,
   });
 
   await scheduleOccurrenceNotifications(reminder, occurrences);
@@ -478,6 +495,117 @@ export async function cancelOccurrenceNotification(
   await cancelNotifications(plugin, ids);
 }
 
+// Stops the alarm burst for one occurrence: cancels the not-yet-fired
+// re-alerts and clears the already-delivered rings from Notification Center
+// so a stack of duplicates doesn't linger after the user reacts.
+export async function stopAlarmForOccurrence(
+  occurrenceId: string,
+): Promise<void> {
+  await cancelOccurrenceNotification(occurrenceId);
+  await removeDeliveredNotificationsForOccurrence(occurrenceId);
+}
+
+let notificationActionHandlersRegistered = false;
+
+// Wires the "stop ringing" half of the alarm behavior. Tapping a ring, using
+// an action button, or swiping it away fires localNotificationActionPerformed;
+// a ring arriving while the app is open and visible fires
+// localNotificationReceived. Either way the user has seen the reminder, so
+// the occurrence's remaining re-alerts are cancelled.
+export function registerNotificationActionHandlers(): void {
+  if (
+    notificationActionHandlersRegistered ||
+    !isNativeNotificationPlatform()
+  ) {
+    return;
+  }
+
+  notificationActionHandlersRegistered = true;
+
+  // LocalNotifications is a Capacitor plugin Proxy: calling methods on it is
+  // fine, but it must never be awaited or used to settle a Promise (its `get`
+  // trap turns `then` into a native call that never answers — see
+  // getPreferencesPlugin in storage.ts). addListener is one of the few props
+  // the Proxy special-cases, and the returned listener-handle promise is a
+  // plain object, so awaiting *that* is safe.
+  void LocalNotifications.addListener(
+    "localNotificationActionPerformed",
+    (event) => {
+      stopAlarmFromNotificationExtra(event?.notification?.extra);
+    },
+  ).catch((error) => {
+    recordNotificationPluginError("LocalNotifications.addListener", error);
+  });
+
+  void LocalNotifications.addListener(
+    "localNotificationReceived",
+    (notification) => {
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "visible"
+      ) {
+        stopAlarmFromNotificationExtra(notification?.extra);
+      }
+    },
+  ).catch((error) => {
+    recordNotificationPluginError("LocalNotifications.addListener", error);
+  });
+}
+
+function stopAlarmFromNotificationExtra(extra: unknown): void {
+  if (typeof extra !== "object" || extra === null) {
+    return;
+  }
+
+  const { occurrenceId } = extra as { occurrenceId?: unknown };
+
+  if (typeof occurrenceId !== "string" || occurrenceId.length === 0) {
+    return;
+  }
+
+  void enqueueReconcile(`stop alarm ${occurrenceId}`, () =>
+    stopAlarmForOccurrence(occurrenceId),
+  );
+}
+
+async function removeDeliveredNotificationsForOccurrence(
+  occurrenceId: string,
+): Promise<void> {
+  const plugin = await getLocalNotificationsPlugin();
+
+  if (!plugin?.removeDeliveredNotifications) {
+    return;
+  }
+
+  const delivered = await getDeliveredNotifications(plugin);
+
+  if (!delivered) {
+    return;
+  }
+
+  const notifications = delivered.notifications
+    .filter(isAppNotification)
+    .filter((notification) => notification.extra?.occurrenceId === occurrenceId)
+    .map((notification) => ({ id: notification.id }));
+
+  if (notifications.length === 0) {
+    return;
+  }
+
+  try {
+    await withNativeTimeout(
+      plugin.removeDeliveredNotifications({ notifications }),
+      "LocalNotifications.removeDeliveredNotifications",
+      NOTIFICATION_NATIVE_CALL_TIMEOUT_MS,
+    );
+  } catch (error) {
+    recordNotificationPluginError(
+      "LocalNotifications.removeDeliveredNotifications",
+      error,
+    );
+  }
+}
+
 export async function scheduleOccurrenceNotification(
   reminder: Reminder,
   occurrence: ReminderOccurrence,
@@ -504,15 +632,16 @@ export async function scheduleOccurrenceNotifications(
   await ensureActionTypesRegistered(plugin);
 
   const appSettings = settings ?? (await getSettings());
+  const sound = await resolveNotificationSound();
   const earliestScheduledAt = Date.now() + MIN_NOTIFICATION_LEAD_MS;
   const notifications = occurrences
     .filter(
       (occurrence) =>
         new Date(occurrence.scheduledFor).getTime() >= earliestScheduledAt,
     )
-    .map((occurrence) =>
-      toLocalNotification(reminder, occurrence, appSettings),
-  );
+    .flatMap((occurrence) =>
+      toAlarmNotifications(reminder, occurrence, appSettings, sound),
+    );
 
   if (notifications.length > 0) {
     try {
@@ -582,23 +711,20 @@ async function cancelAllAppNotifications(): Promise<void> {
   await cancelNotifications(plugin, ids);
 }
 
-function toLocalNotification(
+function toAlarmNotifications(
   reminder: Reminder,
   occurrence: ReminderOccurrence,
   settings: AppSettings,
-): LocalNotificationDescriptor {
+  sound: string,
+): LocalNotificationDescriptor[] {
   const text = getNotificationText(reminder, settings);
 
-  return {
-    id: notificationIdForOccurrence(occurrence.id),
+  return buildAlarmBurst({
+    occurrenceKey: occurrence.id,
     title: text.title,
     body: text.body,
-    sound: DEFAULT_NOTIFICATION_SOUND,
-    silent: false,
-    schedule: {
-      at: new Date(occurrence.scheduledFor),
-      allowWhileIdle: true,
-    },
+    firstAt: new Date(occurrence.scheduledFor).getTime(),
+    sound,
     extra: {
       app: APP_NOTIFICATION_MARKER,
       reminderId: reminder.id,
@@ -606,8 +732,45 @@ function toLocalNotification(
       scheduledFor: occurrence.scheduledFor,
       source: occurrence.source,
     },
-    actionTypeId: REMINDER_ACTION_TYPE_ID,
-  };
+  });
+}
+
+// All rings of a burst share the occurrence's extra payload (and therefore
+// its occurrenceId), so cancelOccurrenceNotification and
+// cancelReminderNotifications sweep up re-alerts without knowing about them.
+function buildAlarmBurst(options: {
+  occurrenceKey: string;
+  title: string;
+  body: string;
+  firstAt: number;
+  sound: string;
+  extra: Record<string, unknown>;
+}): LocalNotificationDescriptor[] {
+  const notifications: LocalNotificationDescriptor[] = [];
+
+  for (let ring = 0; ring <= ALARM_REPEAT_COUNT; ring += 1) {
+    notifications.push({
+      id: notificationIdForOccurrence(
+        ring === 0 ? options.occurrenceKey : `${options.occurrenceKey}#ring-${ring}`,
+      ),
+      title: options.title,
+      body: options.body,
+      sound: options.sound,
+      silent: false,
+      schedule: {
+        at: new Date(options.firstAt + ring * ALARM_REPEAT_INTERVAL_MS),
+        allowWhileIdle: true,
+      },
+      extra: { ...options.extra, ring },
+      actionTypeId: REMINDER_ACTION_TYPE_ID,
+    });
+  }
+
+  return notifications;
+}
+
+async function resolveNotificationSound(): Promise<string> {
+  return (await getAlarmSoundInstallation()) ?? DEFAULT_NOTIFICATION_SOUND;
 }
 
 async function ensureActionTypesRegistered(
@@ -622,7 +785,11 @@ async function ensureActionTypesRegistered(
       plugin.registerActionTypes({
         types: [
           {
+            // iosCustomDismissAction makes swiping a notification away fire
+            // localNotificationActionPerformed with actionId "dismiss", so
+            // dismissing one ring also stops the rest of the alarm burst.
             id: REMINDER_ACTION_TYPE_ID,
+            iosCustomDismissAction: true,
             actions: [
               { id: "done", title: "Done", foreground: false },
               { id: "later10", title: "Later 10m", foreground: false },
@@ -833,6 +1000,8 @@ function createNativeBridgeLocalNotificationsPlugin(
       call<{ notifications: Array<LocalNotificationDescriptor> }>(
         "getDeliveredNotifications",
       ),
+    removeDeliveredNotifications: (options) =>
+      call<void>("removeDeliveredNotifications", options),
     areEnabled: () => call<{ value: boolean }>("areEnabled"),
   };
 }
