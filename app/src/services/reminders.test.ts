@@ -122,7 +122,7 @@ describe("reminders", () => {
     await expect(getReminder(created.id)).resolves.toBeNull();
   });
 
-  it("removes untouched seeded starter reminders", async () => {
+  it("preserves untouched seeded starter reminders during app update cleanup", async () => {
     for (const input of legacyStarterInputs) {
       await createReminder(input);
     }
@@ -130,7 +130,7 @@ describe("reminders", () => {
 
     await removeLegacyStarterReminders();
 
-    await expect(listReminders()).resolves.toHaveLength(0);
+    await expect(listReminders()).resolves.toHaveLength(3);
   });
 
   it("keeps a reminder that shares a starter's text but differs in schedule", async () => {
