@@ -5,6 +5,7 @@ afterEach(() => {
   vi.resetModules();
   vi.doUnmock("@capacitor/core");
   vi.doUnmock("@capacitor/preferences");
+  vi.unstubAllGlobals();
 });
 
 describe("storage", () => {
@@ -71,7 +72,95 @@ describe("storage", () => {
     await expect(readJson(STORAGE_KEYS.reminders, [])).resolves.toEqual([]);
     expect(preferences.get).toHaveBeenCalledTimes(1);
   });
+
+  // Builds shipped before the native-storage fix stored everything in webview
+  // localStorage. After updating to a fixed build, native Preferences is empty,
+  // so without adoption every reminder would look deleted.
+  it("adopts legacy localStorage data when native Preferences is empty", async () => {
+    const legacyReminders = [{ id: "legacy-reminder" }];
+    const localStorage = createFakeLocalStorage({
+      "reminders:v1": JSON.stringify(legacyReminders),
+    });
+    vi.stubGlobal("localStorage", localStorage);
+    const preferences = {
+      get: vi.fn().mockResolvedValue({ value: null }),
+      remove: vi.fn(),
+      set: vi.fn().mockResolvedValue(undefined),
+    };
+
+    const { readJson, STORAGE_KEYS } = await loadNativeStorage(preferences);
+
+    await expect(
+      readJson<Array<{ id: string }>>(STORAGE_KEYS.reminders, []),
+    ).resolves.toEqual(legacyReminders);
+    expect(preferences.set).toHaveBeenCalledWith({
+      key: STORAGE_KEYS.reminders,
+      value: JSON.stringify(legacyReminders),
+    });
+  });
+
+  it("prefers native Preferences over stale localStorage data", async () => {
+    const nativeReminders = [{ id: "native-reminder" }];
+    vi.stubGlobal(
+      "localStorage",
+      createFakeLocalStorage({
+        "reminders:v1": JSON.stringify([{ id: "stale-reminder" }]),
+      }),
+    );
+    const preferences = {
+      get: vi
+        .fn()
+        .mockResolvedValue({ value: JSON.stringify(nativeReminders) }),
+      remove: vi.fn(),
+      set: vi.fn(),
+    };
+
+    const { readJson, STORAGE_KEYS } = await loadNativeStorage(preferences);
+
+    await expect(
+      readJson<Array<{ id: string }>>(STORAGE_KEYS.reminders, []),
+    ).resolves.toEqual(nativeReminders);
+    expect(preferences.set).not.toHaveBeenCalled();
+  });
+
+  it("mirrors native writes into localStorage and clears it on remove", async () => {
+    const localStorage = createFakeLocalStorage();
+    vi.stubGlobal("localStorage", localStorage);
+    const preferences = {
+      get: vi.fn().mockResolvedValue({ value: null }),
+      remove: vi.fn().mockResolvedValue(undefined),
+      set: vi.fn().mockResolvedValue(undefined),
+    };
+
+    const { writeJson, removeStoredValue, STORAGE_KEYS } =
+      await loadNativeStorage(preferences);
+
+    await writeJson(STORAGE_KEYS.reminders, [{ id: "mirrored" }]);
+    expect(localStorage.getItem(STORAGE_KEYS.reminders)).toBe(
+      JSON.stringify([{ id: "mirrored" }]),
+    );
+
+    await removeStoredValue(STORAGE_KEYS.reminders);
+    expect(preferences.remove).toHaveBeenCalledWith({
+      key: STORAGE_KEYS.reminders,
+    });
+    expect(localStorage.getItem(STORAGE_KEYS.reminders)).toBeNull();
+  });
 });
+
+function createFakeLocalStorage(initial: Record<string, string> = {}) {
+  const store = new Map(Object.entries(initial));
+
+  return {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      store.set(key, value);
+    },
+    removeItem: (key: string) => {
+      store.delete(key);
+    },
+  };
+}
 
 function loadNativeStorage(preferences: {
   get: ReturnType<typeof vi.fn>;

@@ -104,15 +104,15 @@ export async function removeStoredValue(key: string): Promise<void> {
         preferences.remove({ key }),
         `Preferences.remove(${formatStorageKey(key)})`,
       );
-      return;
     } catch (error) {
       disablePreferencesAfterPermanentFailure(error);
     }
   }
 
+  // Always clear the webview copies too — a leftover localStorage value would
+  // be adopted back into Preferences by the next read.
   if (hasLocalStorage()) {
     globalThis.localStorage.removeItem(key);
-    return;
   }
 
   memoryStore.delete(key);
@@ -123,12 +123,16 @@ async function readRawValue(key: string): Promise<string | null> {
 
   if (preferences) {
     try {
-      return (
-        await withNativeTimeout(
-          preferences.get({ key }),
-          `Preferences.get(${formatStorageKey(key)})`,
-        )
-      ).value;
+      const { value } = await withNativeTimeout(
+        preferences.get({ key }),
+        `Preferences.get(${formatStorageKey(key)})`,
+      );
+
+      if (value != null && value !== "") {
+        return value;
+      }
+
+      return adoptLegacyFallbackValue(preferences, key);
     } catch (error) {
       disablePreferencesAfterPermanentFailure(error);
     }
@@ -150,6 +154,7 @@ async function writeRawValue(key: string, value: string): Promise<void> {
         preferences.set({ key, value }),
         `Preferences.set(${formatStorageKey(key)})`,
       );
+      mirrorFallbackValue(key, value);
       return;
     } catch (error) {
       disablePreferencesAfterPermanentFailure(error);
@@ -162,6 +167,52 @@ async function writeRawValue(key: string, value: string): Promise<void> {
   }
 
   memoryStore.set(key, value);
+}
+
+// Builds shipped before the native-storage fix silently wrote everything to
+// WKWebView localStorage because each Preferences call timed out. After that
+// fix, reads hit native Preferences first — which those builds never populated
+// — so data saved by an old build looks deleted after an app update. When
+// Preferences has no value for a key but localStorage does, adopt the legacy
+// value into Preferences so it survives webview-storage eviction, and return
+// it as the current value.
+async function adoptLegacyFallbackValue(
+  preferences: PreferencesPlugin,
+  key: string,
+): Promise<string | null> {
+  const legacyValue = hasLocalStorage()
+    ? globalThis.localStorage.getItem(key)
+    : null;
+
+  if (legacyValue == null || legacyValue === "") {
+    return null;
+  }
+
+  try {
+    await withNativeTimeout(
+      preferences.set({ key, value: legacyValue }),
+      `Preferences.set(${formatStorageKey(key)})`,
+    );
+  } catch (error) {
+    disablePreferencesAfterPermanentFailure(error);
+  }
+
+  return legacyValue;
+}
+
+// Keep the webview copy in sync with native Preferences: it is both the read
+// fallback when a native call times out and the source legacy adoption reads
+// from, so a stale copy here could resurrect deleted data.
+function mirrorFallbackValue(key: string, value: string): void {
+  if (!hasLocalStorage()) {
+    return;
+  }
+
+  try {
+    globalThis.localStorage.setItem(key, value);
+  } catch {
+    // Mirroring is best-effort; native Preferences already holds the value.
+  }
 }
 
 // Deliberately synchronous — the returned proxy must never be awaited or used
