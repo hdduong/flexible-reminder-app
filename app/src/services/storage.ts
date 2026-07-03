@@ -17,7 +17,7 @@ interface PreferencesPlugin {
 }
 
 const memoryStore = new Map<string, string>();
-let preferencesPromise: Promise<PreferencesPlugin | null> | null = null;
+let preferencesDisabled = false;
 
 export async function listRemindersFromStorage(): Promise<Reminder[]> {
   return readJson<Reminder[]>(STORAGE_KEYS.reminders, []);
@@ -96,7 +96,7 @@ export async function writeJson<T>(key: string, value: T): Promise<void> {
 }
 
 export async function removeStoredValue(key: string): Promise<void> {
-  const preferences = await getPreferencesPlugin();
+  const preferences = getPreferencesPlugin();
 
   if (preferences) {
     try {
@@ -119,7 +119,7 @@ export async function removeStoredValue(key: string): Promise<void> {
 }
 
 async function readRawValue(key: string): Promise<string | null> {
-  const preferences = await getPreferencesPlugin();
+  const preferences = getPreferencesPlugin();
 
   if (preferences) {
     try {
@@ -142,7 +142,7 @@ async function readRawValue(key: string): Promise<string | null> {
 }
 
 async function writeRawValue(key: string, value: string): Promise<void> {
-  const preferences = await getPreferencesPlugin();
+  const preferences = getPreferencesPlugin();
 
   if (preferences) {
     try {
@@ -164,24 +164,17 @@ async function writeRawValue(key: string, value: string): Promise<void> {
   memoryStore.set(key, value);
 }
 
-async function getPreferencesPlugin(): Promise<PreferencesPlugin | null> {
-  if (!preferencesPromise) {
-    preferencesPromise = loadPreferencesPlugin();
-  }
-
-  try {
-    return await withNativeTimeout(
-      preferencesPromise,
-      "Preferences plugin load",
-    );
-  } catch (error) {
-    disablePreferencesAfterPermanentFailure(error);
-    return null;
-  }
-}
-
-async function loadPreferencesPlugin(): Promise<PreferencesPlugin | null> {
-  if (Capacitor.getPlatform() === "web") {
+// Deliberately synchronous — the returned proxy must never be awaited or used
+// to resolve a Promise. Capacitor plugin objects are Proxies whose `get` trap
+// turns ANY property, including `then`, into a native method call. Resolving a
+// Promise with the proxy makes the JS engine adopt it as a thenable: it calls
+// proxy.then(resolve, reject) over the bridge, native never invokes those
+// callbacks, and the awaiting caller hangs until a timeout. That adoption hang
+// is why every storage call used to pay a "Preferences plugin load" timeout on
+// device and fall back to localStorage. Each native call above still has its
+// own withNativeTimeout guard.
+function getPreferencesPlugin(): PreferencesPlugin | null {
+  if (preferencesDisabled || Capacitor.getPlatform() === "web") {
     return null;
   }
 
@@ -205,6 +198,6 @@ function formatStorageKey(key: string): string {
 
 function disablePreferencesAfterPermanentFailure(error: unknown): void {
   if (!(error instanceof NativeTimeoutError)) {
-    preferencesPromise = Promise.resolve(null);
+    preferencesDisabled = true;
   }
 }
