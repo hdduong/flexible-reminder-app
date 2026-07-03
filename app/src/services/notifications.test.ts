@@ -142,6 +142,11 @@ describe("notifications", () => {
   it("treats only the web platform as notification-incapable", () => {
     expect(isNativeNotificationPlatform()).toBe(true);
 
+    capacitorMocks.isNativePlatform.mockImplementationOnce(() => {
+      throw new Error("bridge warming up");
+    });
+    expect(isNativeNotificationPlatform()).toBe(true);
+
     capacitorMocks.getPlatform.mockReturnValue("web");
     capacitorMocks.isNativePlatform.mockReturnValue(false);
     expect(isNativeNotificationPlatform()).toBe(false);
@@ -277,18 +282,26 @@ describe("notifications", () => {
   });
 
   it("records the verbatim native failure for on-device display", async () => {
-    localNotificationMocks.schedule.mockRejectedValueOnce(
-      new Error("not implemented"),
-    );
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
 
-    await expect(sendTestNotification()).resolves.toBe("unavailable");
+    try {
+      localNotificationMocks.schedule.mockRejectedValueOnce(
+        new Error("not implemented"),
+      );
 
-    expect(getLastNativeNotificationError()).toBe("schedule: not implemented");
+      await expect(sendTestNotification()).resolves.toBe("unavailable");
 
-    // Each attempt is scoped fresh: a later successful attempt must not keep
-    // showing the stale failure detail.
-    await expect(sendTestNotification()).resolves.toBe("scheduled");
-    expect(getLastNativeNotificationError()).toBeNull();
+      expect(getLastNativeNotificationError()).toBe("schedule: not implemented");
+
+      // Each attempt is scoped fresh: a later successful attempt must not keep
+      // showing the stale failure detail.
+      await expect(sendTestNotification()).resolves.toBe("scheduled");
+      expect(getLastNativeNotificationError()).toBeNull();
+    } finally {
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
   });
 
   it("reports native notification runtime failures", async () => {

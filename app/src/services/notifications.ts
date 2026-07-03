@@ -109,7 +109,12 @@ export function isNativeNotificationPlatform(): boolean {
   const bridge = getCapacitorBridge();
 
   if (typeof bridge.isNativePlatform === "function") {
-    return bridge.isNativePlatform();
+    try {
+      return bridge.isNativePlatform();
+    } catch {
+      // Fall through to the platform string; partially initialized bridges can
+      // still expose getPlatform even when isNativePlatform is not callable yet.
+    }
   }
 
   return getCapacitorPlatform() !== "web";
@@ -807,13 +812,13 @@ async function loadLocalNotificationsPlugin(): Promise<LocalNotificationsPlugin 
 function createNativeBridgeLocalNotificationsPlugin(
   bridge: CapacitorNativeBridge,
 ): LocalNotificationsPlugin {
-  const call = <T>(methodName: string, options?: unknown) =>
-    bridge.nativePromise?.call(
-      bridge,
-      "LocalNotifications",
-      methodName,
-      options,
-    ) as Promise<T>;
+  if (typeof bridge.nativePromise !== "function") {
+    throw new Error("Capacitor native bridge is missing nativePromise.");
+  }
+
+  const nativePromise = bridge.nativePromise.bind(bridge);
+  const call = <T>(methodName: string, options?: unknown): Promise<T> =>
+    nativePromise<T>("LocalNotifications", methodName, options);
 
   return {
     checkPermissions: () => call<PermissionResponse>("checkPermissions"),
