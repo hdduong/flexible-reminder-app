@@ -255,6 +255,15 @@ test("shows privacy and snooze settings", async ({ page }, testInfo) => {
     body: screenshot,
     contentType: "image/png",
   });
+
+  // On the web platform "Save As…" falls back to a plain file download.
+  const downloadPromise = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Save As…" }).click();
+  const download = await downloadPromise;
+  expect(download.suggestedFilename()).toMatch(
+    /^flexible-reminder-export-\d{4}-\d{2}-\d{2}\.json$/,
+  );
+  await expect(page.getByText("Export downloaded.")).toBeVisible();
 });
 
 async function swipeLeft(locator: Locator) {

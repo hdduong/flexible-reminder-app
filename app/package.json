@@ -19,6 +19,7 @@
     "@capacitor/ios": "^7.6.7",
     "@capacitor/local-notifications": "^7.0.2",
     "@capacitor/preferences": "^7.0.2",
+    "@capacitor/share": "^7.0.4",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },

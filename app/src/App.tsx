@@ -38,6 +38,7 @@ import {
   sendTestNotification,
 } from "./services/notifications";
 import type { NotificationDiagnostics } from "./services/notifications";
+import { exportAllData } from "./services/exportData";
 
 type RepeatMode = "interval" | "exact_times";
 type Tab = "today" | "reminders" | "settings";
@@ -699,6 +700,8 @@ function SettingsScreen({
     null,
   );
   const [isNotificationBusy, setIsNotificationBusy] = useState(false);
+  const [exportMessage, setExportMessage] = useState<string | null>(null);
+  const [isExporting, setIsExporting] = useState(false);
 
   useEffect(() => {
     void refreshNotificationDiagnostics();
@@ -783,6 +786,29 @@ function SettingsScreen({
       await refreshNotificationDiagnostics();
     } finally {
       setIsNotificationBusy(false);
+    }
+  }
+
+  async function exportData() {
+    setIsExporting(true);
+    setExportMessage(null);
+
+    try {
+      const result = await exportAllData();
+      if (result === "saved") {
+        // The share sheet doesn't reveal what the user picked (Files,
+        // AirDrop, Mail, …), so stay neutral about the destination.
+        setExportMessage("Export complete.");
+      } else if (result === "downloaded") {
+        setExportMessage("Export downloaded.");
+      }
+      // "canceled" — the user closed the share sheet; no message needed.
+    } catch (error) {
+      setExportMessage(
+        `Export failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    } finally {
+      setIsExporting(false);
     }
   }
 
@@ -890,9 +916,24 @@ function SettingsScreen({
           </select>
         </SettingsRow>
 
-        <SettingsRow label="Export data" value={`${reminderCount} reminders`} />
+        <SettingsRow label="Export data" value={`${reminderCount} reminders`}>
+          <button
+            type="button"
+            className="secondary-button"
+            disabled={isExporting}
+            onClick={() => void exportData()}
+          >
+            Save As…
+          </button>
+        </SettingsRow>
         <SettingsRow label="About" value={`Flexible Reminder ${appVersion}`} />
       </div>
+
+      {exportMessage && (
+        <div className="settings-note" role="status">
+          {exportMessage}
+        </div>
+      )}
     </div>
   );
 }
