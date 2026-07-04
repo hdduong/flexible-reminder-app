@@ -796,7 +796,9 @@ function SettingsScreen({
     try {
       const result = await exportAllData();
       if (result === "saved") {
-        setExportMessage("Export saved.");
+        // The share sheet doesn't reveal what the user picked (Files,
+        // AirDrop, Mail, …), so stay neutral about the destination.
+        setExportMessage("Export complete.");
       } else if (result === "downloaded") {
         setExportMessage("Export downloaded.");
       }

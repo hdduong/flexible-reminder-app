@@ -140,5 +140,10 @@ function downloadInBrowser(fileName: string, json: string): void {
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
-  URL.revokeObjectURL(url);
+  // Some browsers only start reading the blob URL after the click handler
+  // returns; revoking synchronously can truncate the download to 0 bytes.
+  // The revoke function is captured so the deferred call is unaffected by
+  // later changes to the URL global.
+  const revokeObjectURL = URL.revokeObjectURL.bind(URL);
+  setTimeout(() => revokeObjectURL(url), 10_000);
 }
